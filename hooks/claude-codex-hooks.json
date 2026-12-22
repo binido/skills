@@ -9,6 +9,12 @@
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-.}}/hooks/comment_check.py\" --event post-tool-use",
             "timeout": 10,
             "statusMessage": "Checking comment style..."
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-.}}/hooks/test_check.py\" --event post-tool-use",
+            "timeout": 10,
+            "statusMessage": "Checking test hygiene..."
           }
         ]
       }
@@ -21,6 +27,12 @@
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-.}}/hooks/comment_check.py\" --event stop",
             "timeout": 10,
             "statusMessage": "Checking comment style before finishing..."
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-.}}/hooks/test_check.py\" --event stop",
+            "timeout": 10,
+            "statusMessage": "Checking temporary and permanent tests before finishing..."
           }
         ]
       }

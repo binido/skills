@@ -40,12 +40,21 @@ npx skills@latest add binido/skills -g
 
 ## Хуки
 
-Плагин поставляет хуки проверки комментариев и докстрингов в `.py`-файлах на базе `skills/clean-comments/scripts/scan_comments.py` (`hooks.json` для AGY, `.codex-plugin/plugin.json` + `hooks/claude-codex-hooks.json` для Codex и Claude Code):
+Плагин поставляет два набора хуков (`hooks.json` для AGY, `.codex-plugin/plugin.json` + `hooks/claude-codex-hooks.json` для Codex и Claude Code):
+
+**Проверка комментариев (`hooks/comment_check.py`)** на базе `skills/clean-comments/scripts/scan_comments.py`:
 
 - **После правки файла (`PostToolUse`)** — сканирует отредактированные `.py`-файлы и сразу передает агенту найденные нарушения (в Codex/Claude через `additionalContext`, в AGY через `PreInvocation` перед следующим шагом, не перезаписывая вывод тула). В git-репозиториях проверяются только измененные относительно `HEAD` строки (и новые файлы целиком), чтобы не трогать старый код. Если нашлись неудобные символы и в файле нет нетронутых старых символов, в подсказке сразу есть команда `normalize_chars.py --write`.
 - **Перед завершением хода (`Stop`)** — повторно проверяет затронутые в сессии `.py`-файлы и блокирует остановку максимум 1 раз за ход, если нарушения остались.
 
-Временно отключить хук можно переменной окружения `COMMENT_HOOK_DISABLE=1`.
+Временно отключить: `COMMENT_HOOK_DISABLE=1`.
+
+**Контроль тестов (`hooks/test_check.py`)** для любого языка:
+
+- **После правки файла (`PostToolUse`)** — запоминает временные тесты (`**/tests/tmp/**`, `**/test/tmp/**`, `**/__tests__/tmp/**`, `**/spec/tmp/**`, `*_tmp_test.*`, `*.tmp.test.*`, `*.tmp.spec.*`) без помех во время работы; в измененных строках постоянных тестов ловит `.only`, безусловный `skip`/`ignore`, `assert True`, пустые новые тестовые файлы без проверок и мягко напоминает о `test-style` при резком раздувании файла или избыточных проверках моков.
+- **Перед завершением хода (`Stop`)** — проверяет оставшиеся временные тестовые файлы (включая созданные через shell, по `git status`), пустые папки `tmp` и незакрытые жесткие дефекты постоянных тестов, блокируя остановку максимум 1 раз за ход.
+
+Временно отключить: `TEST_HOOK_DISABLE=1`.
 
 ## Скилы
 
@@ -54,8 +63,10 @@ npx skills@latest add binido/skills -g
 | [branch-desc](skills/branch-desc/SKILL.md) | Описание изменений ветки для MR/PR |
 | [change](skills/change/SKILL.md) | Общий процесс нетривиального изменения, дополняющий профильные скиллы любого агента |
 | [clean-comments](skills/clean-comments/SKILL.md) | Чистка уже написанных комментариев и докстрингов |
+| [clean-tests](skills/clean-tests/SKILL.md) | Чистка раздутых, дублирующих и забытых временных тестов |
 | [comment-style](skills/comment-style/SKILL.md) | Сразу пишет комментарии и докстринги в нужном стиле |
 | [mentor](skills/mentor/SKILL.md) | Режим наставника: подсказки вместо готового кода, только ручной вызов |
+| [test-style](skills/test-style/SKILL.md) | Точечные постоянные тесты и временные проверки в `tmp` с удалением после задачи |
 | [verify-endpoint](skills/verify-endpoint/SKILL.md) | Проверка HTTP-ручек на локальном сервере |
 
 ## Как добавить скил

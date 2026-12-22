@@ -26,5 +26,33 @@
         "timeout": 10
       }
     ]
+  },
+  "test-check": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/test_check.py --host agy --event post-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/test_check.py --host agy --event pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/test_check.py --host agy --event stop",
+        "timeout": 10
+      }
+    ]
   }
 }

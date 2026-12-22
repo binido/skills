@@ -1,0 +1,9 @@
+{
+  "name": "binido-skills",
+  "version": "1.0.0",
+  "description": "Мои скилы и хуки для агентов: описание веток, изменения, чистка комментов, проверка ручек.",
+  "author": {
+    "name": "binido"
+  },
+  "repository": "https://github.com/binido/skills"
+}

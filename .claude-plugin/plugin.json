@@ -3,5 +3,6 @@
   "description": "Мои скилы для агентов: описание веток, изменения, чистка комментов, проверка ручек.",
   "author": { "name": "binido" },
   "repository": "https://github.com/binido/skills",
-  "license": "MIT"
+  "license": "MIT",
+  "hooks": "./hooks/claude-codex-hooks.json"
 }

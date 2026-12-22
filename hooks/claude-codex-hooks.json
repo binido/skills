@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "apply_patch|ApplyPatch|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-.}}/hooks/comment_check.py\" --event post-tool-use",
+            "timeout": 10,
+            "statusMessage": "Checking comment style..."
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-.}}/hooks/comment_check.py\" --event stop",
+            "timeout": 10,
+            "statusMessage": "Checking comment style before finishing..."
+          }
+        ]
+      }
+    ]
+  }
+}

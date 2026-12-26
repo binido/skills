@@ -392,6 +392,355 @@ class CommentHookTests(unittest.TestCase):
             # В старых строках есть неудобные символы, поэтому normalize_chars не предлагаем.
             self.assertNotIn("normalize_chars.py", ctx)
 
+    def test_valid_docstrings_sections_lists_directives_and_nouns_pass(self) -> None:
+        """Секции документации, списки, директивы, URL и существительные на -ть не дают ошибок."""
+        valid_py = '''# -*- coding: utf-8 -*-
+
+class OrderEntity:
+    """Сущность заказа."""
+
+    def path_info(self) -> str:
+        """Путь к файлу заказа."""
+        # Поддерживаемые форматы:
+        # - json
+        # - yaml
+        # Продукты: 1. Яйцо 2. Молоко
+        # Смотри https://example.com:8080/docs?a=1;b=2 и redis://localhost:6379/0
+        # Пример {'ключ': 1}, EPSG:4326, text/plain; charset=utf-8, `a: b; c`, arr[:3]
+        return "ok"  # pragma: no cover
+
+
+def calc(amount: int) -> int:
+    """Считает сумму.
+
+    Пароль по ТЗ:
+    - 8-72 символа
+    - цифра
+
+    Args:
+        amount (int): Сумма в копейках.
+
+    Returns:
+        Итоговая сумма.
+
+    Raises:
+        ValueError: Если сумма отрицательная.
+
+    Examples:
+        >>> d = {"a": 1}; calc(2)
+        4
+    """
+    # pyright: ignore[reportGeneralTypeIssues]
+    # pylint: disable=unused-argument
+    # fmt: off
+    return amount * 2
+
+
+def sphinx_style(authentication_token: str) -> str:
+    """Строит заголовок авторизации.
+
+    :param authentication_token: Токен доступа.
+    :returns: Готовый заголовок.
+    """
+    return authentication_token
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin_data = root / "plugin-data"
+            target = root / "valid_docs.py"
+            target.write_text(valid_py, encoding="utf-8")
+
+            post = run_hook(
+                {
+                    "session_id": "sess-valid-docs",
+                    "cwd": str(root),
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(target)},
+                },
+                event="post-tool-use",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            self.assertEqual(post, {})
+
+            stop = run_hook(
+                {
+                    "session_id": "sess-valid-docs",
+                    "cwd": str(root),
+                    "stop_hook_active": False,
+                },
+                event="stop",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            self.assertEqual(stop, {})
+
+    def test_module_docstring_respects_linter_config_and_avoids_false_stop_block(self) -> None:
+        """Докстринг модуля учитывает конфиг линтера и без явного ignore не блокирует Stop."""
+        cases = (
+            (
+                "ruff-requires-d100",
+                '[tool.ruff.lint]\nselect = ["D"]\n',
+                '"""Модуль интеграции с банком."""\n\nVALUE = 1\n',
+                False,
+                False,
+            ),
+            (
+                "ruff-ignores-d100",
+                '[tool.ruff.lint]\nignore = ["D100", "D104"]\n',
+                '"""Модуль интеграции с банком."""\n\nVALUE = 1\n',
+                True,
+                True,
+            ),
+            (
+                "no-config-advisory-only",
+                None,
+                '"""Модуль интеграции с банком."""\n\nVALUE = 1\n',
+                True,
+                False,
+            ),
+        )
+        for case_id, pyproject_text, source, expect_post_msg, expect_stop_block in cases:
+            with self.subTest(case=case_id), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                plugin_data = root / "plugin-data"
+                if pyproject_text is not None:
+                    (root / "pyproject.toml").write_text(pyproject_text, encoding="utf-8")
+                target = root / "bank.py"
+                target.write_text(source, encoding="utf-8")
+
+                post = run_hook(
+                    {
+                        "session_id": f"sess-{case_id}",
+                        "cwd": str(root),
+                        "tool_name": "Write",
+                        "tool_input": {"file_path": str(target)},
+                    },
+                    event="post-tool-use",
+                    env_extra={"PLUGIN_DATA": str(plugin_data)},
+                )
+                if expect_post_msg:
+                    self.assertIn("шапка модуля", post["hookSpecificOutput"]["additionalContext"])
+                else:
+                    self.assertEqual(post, {})
+
+                stop = run_hook(
+                    {
+                        "session_id": f"sess-{case_id}",
+                        "cwd": str(root),
+                        "stop_hook_active": False,
+                    },
+                    event="stop",
+                    env_extra={"PLUGIN_DATA": str(plugin_data)},
+                )
+                if expect_stop_block:
+                    self.assertEqual(stop.get("decision"), "block")
+                else:
+                    self.assertEqual(stop, {})
+
+    def test_public_api_and_cli_docstrings_warn_without_blocking_or_normalizing(self) -> None:
+        """Докстринги роутов и CLI-команд не блокируют Stop и не предлагают normalize_chars."""
+        api_py = '''@router.get("/orders")
+def list_orders() -> list[int]:
+    """Отдаёт список заказов — описание для OpenAPI: кратко."""
+    return []
+
+
+@click.command()
+def export_cli() -> None:
+    """Выгружает «отчёт» для пользователя."""
+    return None
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin_data = root / "plugin-data"
+            target = root / "routes.py"
+            target.write_text(api_py, encoding="utf-8")
+
+            post = run_hook(
+                {
+                    "session_id": "sess-public-doc",
+                    "cwd": str(root),
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(target)},
+                },
+                event="post-tool-use",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            ctx = post["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("Предупреждения", ctx)
+            self.assertIn("API-схема", ctx)
+            self.assertNotIn("normalize_chars.py", ctx)
+
+            stop = run_hook(
+                {
+                    "session_id": "sess-public-doc",
+                    "cwd": str(root),
+                    "stop_hook_active": False,
+                },
+                event="stop",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            self.assertEqual(stop, {})
+
+    def test_pre_tool_use_snapshot_protects_uncommitted_and_untracked_user_edits(self) -> None:
+        """PreToolUse снимок отделяет правки агента от незакоммиченных и неотслеживаемых строк пользователя."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin_data = root / "plugin-data"
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+
+            tracked = root / "tracked.py"
+            tracked.write_text(CLEAN_PY, encoding="utf-8")
+            subprocess.run(["git", "add", "tracked.py"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True)
+
+            # Пользователь сам внес незакоммиченную правку с нарушением и создал untracked файл.
+            tracked.write_text("# Пользовательское — тире\n" + CLEAN_PY, encoding="utf-8")
+            untracked = root / "user_new.py"
+            untracked.write_text("# Неотслеживаемое — тире пользователя\nVALUE = 1\n", encoding="utf-8")
+
+            for path in (tracked, untracked):
+                pre = run_hook(
+                    {
+                        "session_id": "sess-user-prot",
+                        "cwd": str(root),
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": str(path)},
+                    },
+                    event="pre-tool-use",
+                    env_extra={"PLUGIN_DATA": str(plugin_data)},
+                )
+                self.assertEqual(pre, {})
+
+            # Агент дописывает чистые строки в оба файла.
+            tracked.write_text(
+                tracked.read_text(encoding="utf-8") + "\ndef helper() -> int:\n    return 2\n",
+                encoding="utf-8",
+            )
+            untracked.write_text(
+                untracked.read_text(encoding="utf-8") + "EXTRA = 2\n",
+                encoding="utf-8",
+            )
+
+            for path in (tracked, untracked):
+                post = run_hook(
+                    {
+                        "session_id": "sess-user-prot",
+                        "cwd": str(root),
+                        "hook_event_name": "PostToolUse",
+                        "tool_name": "Edit",
+                        "tool_input": {"file_path": str(path)},
+                    },
+                    event="post-tool-use",
+                    env_extra={"PLUGIN_DATA": str(plugin_data)},
+                )
+                self.assertEqual(post, {})
+
+            stop = run_hook(
+                {
+                    "session_id": "sess-user-prot",
+                    "cwd": str(root),
+                    "hook_event_name": "Stop",
+                    "stop_hook_active": False,
+                },
+                event="stop",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            self.assertEqual(stop, {})
+
+            # Если агент добавит нарушение в свою новую строку, хук поймает только ее.
+            run_hook(
+                {
+                    "session_id": "sess-user-prot-2",
+                    "cwd": str(root),
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(untracked)},
+                },
+                event="pre-tool-use",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            untracked.write_text(
+                untracked.read_text(encoding="utf-8") + "# Агентское — тире\n",
+                encoding="utf-8",
+            )
+            post_bad = run_hook(
+                {
+                    "session_id": "sess-user-prot-2",
+                    "cwd": str(root),
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(untracked)},
+                },
+                event="post-tool-use",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            ctx = post_bad["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("user_new.py:4", ctx)
+            self.assertNotIn("user_new.py:1", ctx)
+            self.assertNotIn("normalize_chars.py", ctx)
+
+    def test_no_changes_and_repeated_stop_without_host_flag(self) -> None:
+        """При отсутствии правок Stop молчит, а повторный Stop без флага хоста не зацикливается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin_data = root / "plugin-data"
+            artifact = root / "artifacts"
+
+            run_hook(
+                {"session_id": "sess-empty", "cwd": str(root), "hook_event_name": "SessionStart"},
+                event="session-start",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            self.assertEqual(
+                run_hook(
+                    {"session_id": "sess-empty", "cwd": str(root), "stop_hook_active": False},
+                    event="stop",
+                    env_extra={"PLUGIN_DATA": str(plugin_data)},
+                ),
+                {},
+            )
+            self.assertEqual(
+                run_hook(
+                    {
+                        "conversationId": "conv-empty",
+                        "cwd": str(root),
+                        "artifactDirectoryPath": str(artifact),
+                        "terminationReason": "NO_TOOL_CALL",
+                        "continuationActive": False,
+                    },
+                    host="agy",
+                    event="stop",
+                ),
+                {"decision": ""},
+            )
+
+            # Повторный Stop с stop_hook_active=False не блокирует второй раз.
+            target = root / "bad.py"
+            target.write_text(BAD_PY, encoding="utf-8")
+            run_hook(
+                {
+                    "session_id": "sess-repeat",
+                    "cwd": str(root),
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(target)},
+                },
+                event="post-tool-use",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            first = run_hook(
+                {"session_id": "sess-repeat", "cwd": str(root), "stop_hook_active": False},
+                event="stop",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            self.assertEqual(first["decision"], "block")
+            second = run_hook(
+                {"session_id": "sess-repeat", "cwd": str(root), "stop_hook_active": False},
+                event="stop",
+                env_extra={"PLUGIN_DATA": str(plugin_data)},
+            )
+            self.assertEqual(second, {})
+
 
 if __name__ == "__main__":
     unittest.main()

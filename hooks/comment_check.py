@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import _common  # noqa: E402
 import scan_comments  # noqa: E402
 
 MAX_ISSUES = 20
+MAX_SNAPSHOT_BYTES = 1_048_576
 STATE_TTL_SECONDS = 24 * 60 * 60
 
 PATH_KEYS = (
@@ -42,7 +44,6 @@ PATCH_PATTERNS = (
 )
 PATCH_SUMMARY_RE = re.compile(r"^[AM]\s+(.+\.py)\s*$", re.MULTILINE)
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
-ISSUE_LINE_RE = re.compile(r"^(\d+)\s+")
 
 
 def emit(payload: dict[str, Any]) -> None:
@@ -74,6 +75,9 @@ def detect_event(explicit: str | None, payload: dict[str, Any]) -> str:
         return explicit
     raw = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").strip()
     mapping = {
+        "SessionStart": "session-start",
+        "UserPromptSubmit": "user-prompt-submit",
+        "PreToolUse": "pre-tool-use",
         "PostToolUse": "post-tool-use",
         "PreInvocation": "pre-invocation",
         "Stop": "stop",
@@ -113,33 +117,107 @@ def state_file_path(payload: dict[str, Any], cwd: Path) -> Path:
     return base / f"comment-check-{digest}.json"
 
 
+def empty_state() -> dict[str, Any]:
+    """Возвращает пустую структуру состояния сессии."""
+    return {
+        "baseline_untracked": [],
+        "baseline_dirty": [],
+        "baselines": {},
+        "touched": [],
+        "pending_errors": {},
+        "pending_warnings": {},
+        "pending_norm": [],
+        "stop_blocked": False,
+    }
+
+
 def load_state(path: Path) -> dict[str, Any]:
     """Читает состояние сессии, возвращая пустую структуру при ошибке."""
     if not path.is_file():
-        return {"touched": [], "pending": {}, "pending_norm": []}
+        return empty_state()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return {"touched": [], "pending": {}, "pending_norm": []}
+        return empty_state()
     if not isinstance(data, dict):
-        return {"touched": [], "pending": {}, "pending_norm": []}
-    touched = data.get("touched")
-    pending = data.get("pending")
-    pending_norm = data.get("pending_norm")
+        return empty_state()
+
+    def str_list(key: str) -> list[str]:
+        val = data.get(key)
+        return [p for p in val if isinstance(p, str)] if isinstance(val, list) else []
+
+    pending_errors = data.get("pending_errors")
+    if not isinstance(pending_errors, dict):
+        legacy = data.get("pending")
+        pending_errors = legacy if isinstance(legacy, dict) else {}
+
+    pending_warnings = data.get("pending_warnings")
+    baselines = data.get("baselines")
     return {
-        "touched": [p for p in touched if isinstance(p, str)] if isinstance(touched, list) else [],
-        "pending": pending if isinstance(pending, dict) else {},
-        "pending_norm": (
-            [p for p in pending_norm if isinstance(p, str)]
-            if isinstance(pending_norm, list)
-            else []
-        ),
+        "baseline_untracked": str_list("baseline_untracked"),
+        "baseline_dirty": str_list("baseline_dirty"),
+        "baselines": baselines if isinstance(baselines, dict) else {},
+        "touched": str_list("touched"),
+        "pending_errors": pending_errors,
+        "pending_warnings": pending_warnings if isinstance(pending_warnings, dict) else {},
+        "pending_norm": str_list("pending_norm"),
+        "stop_blocked": bool(data.get("stop_blocked", False)),
+    }
+
+
+def cleanup_turn_snapshots(state_path: Path, state: dict[str, Any]) -> None:
+    """Удаляет временные снимки файлов, созданные в текущем ходе."""
+    baselines = state.get("baselines")
+    if isinstance(baselines, dict):
+        for entry in baselines.values():
+            if isinstance(entry, dict):
+                snap = entry.get("snapshot")
+                if isinstance(snap, str) and snap:
+                    try:
+                        Path(snap).unlink()
+                    except OSError:
+                        pass
+    try:
+        for entry in state_path.parent.glob(f"{state_path.stem}-*.snap"):
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def reset_turn_state(state_path: Path, state: dict[str, Any], *, stop_blocked: bool = False) -> dict[str, Any]:
+    """Очищает данные хода, сохраняя базовый список файлов сессии."""
+    cleanup_turn_snapshots(state_path, state)
+    return {
+        "baseline_untracked": list(state.get("baseline_untracked", [])),
+        "baseline_dirty": list(state.get("baseline_dirty", [])),
+        "baselines": {},
+        "touched": [],
+        "pending_errors": {},
+        "pending_warnings": {},
+        "pending_norm": [],
+        "stop_blocked": stop_blocked,
     }
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
     """Атомарно сохраняет состояние сессии и подчищает устаревшие файлы."""
-    if not state.get("touched") and not state.get("pending"):
+    has_data = any(
+        state.get(key)
+        for key in (
+            "baseline_untracked",
+            "baseline_dirty",
+            "baselines",
+            "touched",
+            "pending_errors",
+            "pending_warnings",
+            "pending_norm",
+            "stop_blocked",
+        )
+    )
+    if not has_data:
         try:
             path.unlink()
         except OSError:
@@ -150,9 +228,14 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "updated_at": int(time.time()),
+            "baseline_untracked": state.get("baseline_untracked", []),
+            "baseline_dirty": state.get("baseline_dirty", []),
+            "baselines": state.get("baselines", {}),
             "touched": state.get("touched", []),
-            "pending": state.get("pending", {}),
+            "pending_errors": state.get("pending_errors", {}),
+            "pending_warnings": state.get("pending_warnings", {}),
             "pending_norm": state.get("pending_norm", []),
+            "stop_blocked": bool(state.get("stop_blocked", False)),
         }
         tmp = path.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -164,15 +247,16 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
 
 
 def prune_old_states(directory: Path) -> None:
-    """Удаляет файлы состояния старше суток."""
+    """Удаляет файлы состояния и снимки старше суток."""
     cutoff = time.time() - STATE_TTL_SECONDS
     try:
-        for entry in directory.glob("comment-check-*.json"):
-            try:
-                if entry.stat().st_mtime < cutoff:
-                    entry.unlink()
-            except OSError:
-                pass
+        for pattern in ("comment-check-*.json", "comment-check-*.snap"):
+            for entry in directory.glob(pattern):
+                try:
+                    if entry.stat().st_mtime < cutoff:
+                        entry.unlink()
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -217,8 +301,8 @@ def extract_paths_from_obj(obj: Any) -> list[str]:
     return found
 
 
-def extract_edited_py_files(payload: dict[str, Any], cwd: Path) -> list[Path]:
-    """Возвращает уникальные .py файлы, измененные текущим вызовом тула."""
+def extract_py_paths(payload: dict[str, Any], cwd: Path, *, require_existing: bool) -> list[Path]:
+    """Возвращает уникальные .py файлы из аргументов или вывода тула."""
     raw_paths: list[str] = []
 
     tool_call = payload.get("toolCall")
@@ -229,7 +313,7 @@ def extract_edited_py_files(payload: dict[str, Any], cwd: Path) -> list[Path]:
         raw_paths.extend(extract_paths_from_obj(payload.get("tool_input")))
 
     tool_name = str(payload.get("tool_name") or "").lower()
-    if not raw_paths and tool_name in ("apply_patch", "applypatch"):
+    if require_existing and not raw_paths and tool_name in ("apply_patch", "applypatch"):
         for resp_key in ("tool_response", "tool_output"):
             resp = payload.get(resp_key)
             if isinstance(resp, str):
@@ -251,7 +335,11 @@ def extract_edited_py_files(payload: dict[str, Any], cwd: Path) -> list[Path]:
             real = path.resolve()
         except OSError:
             continue
-        if real.suffix != ".py" or not _common.usable(real):
+        if real.suffix != ".py":
+            continue
+        if _common.SKIP_PARTS.intersection(real.parts):
+            continue
+        if require_existing and not _common.usable(real):
             continue
         key = str(real)
         if key not in seen:
@@ -263,9 +351,60 @@ def extract_edited_py_files(payload: dict[str, Any], cwd: Path) -> list[Path]:
 def display_path(path: Path, cwd: Path) -> str:
     """Форматирует путь относительно cwd, если файл лежит внутри проекта."""
     try:
-        return str(path.relative_to(cwd.resolve()))
+        return str(path.resolve().relative_to(cwd.resolve()))
     except (ValueError, OSError):
         return str(path)
+
+
+def discover_git_py_status(cwd: Path) -> tuple[list[str], list[str]]:
+    """Находит неотслеживаемые и уже измененные .py файлы в git status."""
+    untracked: list[str] = []
+    dirty: list[str] = []
+    try:
+        inside = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if inside.returncode != 0:
+            return untracked, dirty
+        repo_root = Path(inside.stdout.strip())
+        status = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if status.returncode != 0:
+            return untracked, dirty
+    except (OSError, subprocess.SubprocessError):
+        return untracked, dirty
+
+    for raw_line in status.stdout.splitlines():
+        if len(raw_line) < 4:
+            continue
+        code = raw_line[:2]
+        if "D" in code:
+            continue
+        rel = raw_line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        rel = rel.strip('"')
+        candidate = repo_root / rel
+        if candidate.suffix != ".py":
+            continue
+        try:
+            real = candidate.resolve()
+        except OSError:
+            continue
+        if not real.is_file():
+            continue
+        if code == "??":
+            untracked.append(str(real))
+        else:
+            dirty.append(str(real))
+    return sorted(set(untracked)), sorted(set(dirty))
 
 
 def changed_lines_in_git(path: Path) -> set[int] | None:
@@ -310,95 +449,239 @@ def changed_lines_in_git(path: Path) -> set[int] | None:
     return lines
 
 
-def issue_line_number(issue: str, path_prefix: str) -> int | None:
-    """Извлекает номер строки из формата сообщения scan_comments.report."""
-    if not issue.startswith(path_prefix):
+def diff_changed_lines(old_text: str, new_text: str) -> set[int]:
+    """Возвращает 1-based номера строк, добавленных или измененных относительно снимка."""
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    changed: set[int] = set()
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("replace", "insert"):
+            changed.update(range(j1 + 1, j2 + 1))
+    return changed
+
+
+def write_snapshot(state_path: Path, target: Path) -> str | None:
+    """Сохраняет копию файла до правки агента, если файл не превышает лимит размера."""
+    try:
+        if target.stat().st_size > MAX_SNAPSHOT_BYTES:
+            return None
+        content = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
         return None
-    match = ISSUE_LINE_RE.match(issue[len(path_prefix):])
-    return int(match.group(1)) if match else None
+
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        file_digest = hashlib.sha256(str(target).encode("utf-8", errors="ignore")).hexdigest()[:12]
+        snap = state_path.parent / f"{state_path.stem}-{file_digest}.snap"
+        snap.write_text(content, encoding="utf-8")
+        return str(snap)
+    except OSError:
+        return None
 
 
-def scan_files(paths: list[Path], cwd: Path) -> tuple[dict[str, list[str]], set[str]]:
-    """Сканирует файлы, отсекая в tracked git-файлах нарушения вне текущего diff."""
-    results: dict[str, list[str]] = {}
+def resolve_changed_lines(
+    path: Path,
+    baselines: dict[str, Any],
+    baseline_untracked: set[str],
+    baseline_dirty: set[str],
+) -> tuple[set[int] | None, bool]:
+    """Определяет строки, измененные агентом, и флаг неопределенного происхождения."""
+    key = str(path)
+    entry = baselines.get(key)
+    if isinstance(entry, dict):
+        if not entry.get("existed"):
+            return None, False
+        snap_path = entry.get("snapshot")
+        if isinstance(snap_path, str) and Path(snap_path).is_file():
+            try:
+                old_text = Path(snap_path).read_text(encoding="utf-8")
+                new_text = path.read_text(encoding="utf-8")
+                return diff_changed_lines(old_text, new_text), False
+            except (OSError, UnicodeDecodeError):
+                pass
+
+    changed = changed_lines_in_git(path)
+    if changed is None and key in baseline_untracked:
+        return None, True
+    if changed is not None and key in baseline_dirty:
+        return changed, True
+    return changed, False
+
+
+def scan_files(
+    paths: list[Path],
+    cwd: Path,
+    baselines: dict[str, Any] | None = None,
+    baseline_untracked: set[str] | None = None,
+    baseline_dirty: set[str] | None = None,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str]]:
+    """Сканирует файлы, разделяя ошибки и предупреждения только в строках агента."""
+    errors_by_file: dict[str, list[str]] = {}
+    warnings_by_file: dict[str, list[str]] = {}
     safe_for_normalize: set[str] = set()
+
+    baselines = baselines or {}
+    baseline_untracked = baseline_untracked or set()
+    baseline_dirty = baseline_dirty or set()
+
     for path in paths:
         if not _common.usable(path):
             continue
-        raw_issues = scan_comments.report(path)
-        if not raw_issues:
+        findings = scan_comments.scan_file(path)
+        if not findings:
             continue
 
-        prefix = f"{path}:"
-        changed = changed_lines_in_git(path)
+        changed, origin_uncertain = resolve_changed_lines(
+            path, baselines, baseline_untracked, baseline_dirty
+        )
         if changed is not None:
-            filtered = [
-                item for item in raw_issues
-                if issue_line_number(item, prefix) in changed
-            ]
+            filtered = [item for item in findings if item.lineno in changed]
         else:
-            filtered = raw_issues
+            filtered = list(findings)
 
         if not filtered:
             continue
 
-        # normalize_chars.py правит весь файл, поэтому предлагаем его только если
-        # за пределами текущего diff нет чужих неудобных символов.
-        untouched_awkward = any(
-            "символы:" in item and item not in filtered for item in raw_issues
-        )
-        if not untouched_awkward:
-            safe_for_normalize.add(str(path))
+        key = str(path)
+        short = display_path(path, cwd)
+        file_errors: list[str] = []
+        file_warnings: list[str] = []
 
-        short = f"{display_path(path, cwd)}:"
-        formatted = [
-            short + item[len(prefix):] if item.startswith(prefix) else item
+        for item in filtered:
+            text = f"{short}:{item.lineno}  {item.message}"
+            if origin_uncertain:
+                file_warnings.append(
+                    f"{text} (файл уже имел незакоммиченные правки до начала задачи)"
+                )
+            elif item.severity == "warning":
+                suffix = " (публичная документация или API-схема)" if item.public_doc else ""
+                file_warnings.append(f"{text}{suffix}")
+            else:
+                file_errors.append(text)
+
+        if file_errors:
+            errors_by_file[key] = file_errors
+        if file_warnings:
+            warnings_by_file[key] = file_warnings
+
+        # normalize_chars.py правит весь файл, поэтому предлагаем его только когда
+        # неудобные символы есть в ошибках диффа и не затрагивают чужие строки и public docs.
+        has_error_awkward = any(
+            item.awkward and item.severity == "error" and not item.public_doc
             for item in filtered
-        ]
-        results[str(path)] = formatted
-    return results, safe_for_normalize
+        )
+        untouched_awkward = any(
+            item.awkward and item not in filtered for item in findings
+        )
+        public_doc_awkward = any(
+            item.awkward and item.public_doc for item in findings
+        )
+        if has_error_awkward and not untouched_awkward and not public_doc_awkward and not origin_uncertain:
+            safe_for_normalize.add(key)
+
+    return errors_by_file, warnings_by_file, safe_for_normalize
 
 
 def format_message(
-    issues_by_file: dict[str, list[str]],
+    errors_by_file: dict[str, list[str]],
+    warnings_by_file: dict[str, list[str]],
     cwd: Path,
     *,
     is_stop: bool,
     safe_for_normalize: set[str] | None = None,
 ) -> str:
-    """Собирает краткое сообщение для агента с найденными нарушениями."""
-    all_issues: list[str] = []
-    for issues in issues_by_file.values():
-        all_issues.extend(issues)
+    """Собирает сообщение для агента с разделением нарушений и предупреждений."""
+    all_errors = [item for items in errors_by_file.values() for item in items]
+    all_warnings = [item for items in warnings_by_file.values() for item in items]
+    lines: list[str] = []
 
-    shown = all_issues[:MAX_ISSUES]
-    hidden = len(all_issues) - len(shown)
-
-    header = (
-        "[comment-check] Перед завершением поправь нарушения стиля комментариев и докстрингов:"
-        if is_stop
-        else "[comment-check] Найдены нарушения стиля комментариев и докстрингов:"
-    )
-    lines = [header]
-    lines.extend(f"- {item}" for item in shown)
-    if hidden > 0:
-        lines.append(f"- ... и еще {hidden}")
-
-    normalizable = [
-        p for p, items in issues_by_file.items()
-        if any("символы:" in item for item in items)
-        and (safe_for_normalize is None or p in safe_for_normalize)
-    ]
-    if normalizable and NORMALIZE_SCRIPT.is_file():
-        files_arg = " ".join(f'"{display_path(Path(p), cwd)}"' for p in normalizable)
-        lines.append(
-            f'Символы можно починить автоматически: python3 "{NORMALIZE_SCRIPT}" --write {files_arg}'
+    if all_errors:
+        header = (
+            "[comment-check] Перед завершением поправь нарушения стиля комментариев и докстрингов:"
+            if is_stop
+            else "[comment-check] Найдены нарушения стиля комментариев и докстрингов:"
         )
-    lines.append(
-        "Остальное поправь по правилам comment-style (третье лицо, без шапок модулей, "
-        'без ";" и прозаических ":", только клавиатурные символы, без "е" с точками).'
-    )
+        lines.append(header)
+        shown = all_errors[:MAX_ISSUES]
+        lines.extend(f"- {item}" for item in shown)
+        if len(all_errors) > len(shown):
+            lines.append(f"- ... и еще {len(all_errors) - len(shown)}")
+
+        normalizable = [
+            p for p, items in errors_by_file.items()
+            if any("символы:" in item for item in items)
+            and (safe_for_normalize is None or p in safe_for_normalize)
+        ]
+        if normalizable and NORMALIZE_SCRIPT.is_file():
+            files_arg = " ".join(f'"{display_path(Path(p), cwd)}"' for p in normalizable)
+            lines.append(
+                f'Символы можно починить автоматически: python3 "{NORMALIZE_SCRIPT}" --write {files_arg}'
+            )
+
+    if all_warnings and not is_stop:
+        if lines:
+            lines.append("Предупреждения (не блокируют завершение, проверь по правилам проекта):")
+        else:
+            lines.append(
+                "[comment-check] Предупреждения стиля комментариев (не блокируют завершение):"
+            )
+        shown_w = all_warnings[:MAX_ISSUES]
+        lines.extend(f"- {item}" for item in shown_w)
+        if len(all_warnings) > len(shown_w):
+            lines.append(f"- ... и еще {len(all_warnings) - len(shown_w)}")
+
+    if all_errors:
+        lines.append(
+            "Поправь нарушения по правилам comment-style (третье лицо, без ';' и прозаических ':', "
+            'только клавиатурные символы, без "е" с точками). Требования линтера и публичной '
+            "документации имеют приоритет."
+        )
+    else:
+        lines.append(
+            "Если конструкция требуется линтером, документацией проекта или относится к правкам "
+            "пользователя, оставь ее без изменений."
+        )
     return "\n".join(lines)
+
+
+def handle_baseline_refresh(cwd: Path, state_path: Path) -> dict[str, Any]:
+    """Фиксирует исходный список незакоммиченных .py файлов и очищает состояние прошлого хода."""
+    state = load_state(state_path)
+    cleanup_turn_snapshots(state_path, state)
+    untracked, dirty = discover_git_py_status(cwd)
+    fresh = empty_state()
+    fresh["baseline_untracked"] = untracked
+    fresh["baseline_dirty"] = dirty
+    save_state(state_path, fresh)
+    return {}
+
+
+def handle_pre_tool_use(payload: dict[str, Any], cwd: Path, state_path: Path) -> dict[str, Any]:
+    """Сохраняет снимок .py файлов до первого изменения агентом в этом ходе."""
+    targets = extract_py_paths(payload, cwd, require_existing=False)
+    if not targets:
+        return {}
+
+    state = load_state(state_path)
+    baselines: dict[str, Any] = dict(state.get("baselines", {}))
+    updated = False
+
+    for path in targets:
+        key = str(path)
+        if key in baselines:
+            continue
+        if path.is_file():
+            snap = write_snapshot(state_path, path)
+            baselines[key] = {"existed": True, "snapshot": snap}
+        else:
+            baselines[key] = {"existed": False, "snapshot": None}
+        updated = True
+
+    if updated:
+        state["baselines"] = baselines
+        save_state(state_path, state)
+    return {}
 
 
 def handle_post_tool_use(host: str, payload: dict[str, Any], cwd: Path, state_path: Path) -> dict[str, Any]:
@@ -406,37 +689,55 @@ def handle_post_tool_use(host: str, payload: dict[str, Any], cwd: Path, state_pa
     if payload.get("error") or payload.get("tool_error"):
         return {}
 
-    py_files = extract_edited_py_files(payload, cwd)
+    py_files = extract_py_paths(payload, cwd, require_existing=True)
     if not py_files:
         return {}
 
-    issues_by_file, safe_for_normalize = scan_files(py_files, cwd)
     state = load_state(state_path)
+    errors_by_file, warnings_by_file, safe_for_normalize = scan_files(
+        py_files,
+        cwd,
+        baselines=state.get("baselines"),
+        baseline_untracked=set(state.get("baseline_untracked", [])),
+        baseline_dirty=set(state.get("baseline_dirty", [])),
+    )
+
     touched = set(state["touched"])
-    pending: dict[str, list[str]] = dict(state["pending"])
+    pending_errors: dict[str, list[str]] = dict(state["pending_errors"])
+    pending_warnings: dict[str, list[str]] = dict(state["pending_warnings"])
     pending_norm = set(state.get("pending_norm", []))
 
     for path in py_files:
         key = str(path)
-        if key in issues_by_file:
+        if key in errors_by_file:
             touched.add(key)
-            if host == "agy":
-                pending[key] = issues_by_file[key]
-                if key in safe_for_normalize:
-                    pending_norm.add(key)
-                else:
-                    pending_norm.discard(key)
         else:
             touched.discard(key)
-            pending.pop(key, None)
-            pending_norm.discard(key)
+
+        if host == "agy":
+            if key in errors_by_file:
+                pending_errors[key] = errors_by_file[key]
+            else:
+                pending_errors.pop(key, None)
+
+            if key in warnings_by_file:
+                pending_warnings[key] = warnings_by_file[key]
+            else:
+                pending_warnings.pop(key, None)
+
+            if key in safe_for_normalize:
+                pending_norm.add(key)
+            else:
+                pending_norm.discard(key)
 
     state["touched"] = sorted(touched)
-    state["pending"] = pending
+    state["pending_errors"] = pending_errors
+    state["pending_warnings"] = pending_warnings
     state["pending_norm"] = sorted(pending_norm)
+    state["stop_blocked"] = False
     save_state(state_path, state)
 
-    if not issues_by_file:
+    if not errors_by_file and not warnings_by_file:
         return {}
 
     # В AGY PostToolUse не поддерживает additionalContext, поэтому замечания
@@ -445,7 +746,8 @@ def handle_post_tool_use(host: str, payload: dict[str, Any], cwd: Path, state_pa
         return {}
 
     message = format_message(
-        issues_by_file,
+        errors_by_file,
+        warnings_by_file,
         cwd,
         is_stop=False,
         safe_for_normalize=safe_for_normalize,
@@ -458,23 +760,32 @@ def handle_post_tool_use(host: str, payload: dict[str, Any], cwd: Path, state_pa
     }
 
 
-def handle_pre_invocation(host: str, cwd: Path, state_path: Path) -> dict[str, Any]:
-    """Передает в AGY накопленные после PostToolUse нарушения перед вызовом модели."""
-    if host != "agy" or not state_path.is_file():
+def handle_pre_invocation(host: str, payload: dict[str, Any], cwd: Path, state_path: Path) -> dict[str, Any]:
+    """Обновляет базу в начале хода или передает в AGY накопленные замечания."""
+    if host != "agy":
+        return {}
+
+    if payload.get("invocationNum") == 0:
+        return handle_baseline_refresh(cwd, state_path)
+
+    if not state_path.is_file():
         return {}
 
     state = load_state(state_path)
-    pending = state.get("pending") or {}
-    if not pending:
+    pending_errors = state.get("pending_errors") or {}
+    pending_warnings = state.get("pending_warnings") or {}
+    if not pending_errors and not pending_warnings:
         return {}
 
     pending_norm = set(state.get("pending_norm", []))
-    state["pending"] = {}
+    state["pending_errors"] = {}
+    state["pending_warnings"] = {}
     state["pending_norm"] = []
     save_state(state_path, state)
 
     message = format_message(
-        pending,
+        pending_errors,
+        pending_warnings,
         cwd,
         is_stop=False,
         safe_for_normalize=pending_norm,
@@ -491,39 +802,56 @@ def handle_pre_invocation(host: str, cwd: Path, state_path: Path) -> dict[str, A
 
 
 def handle_stop(host: str, payload: dict[str, Any], cwd: Path, state_path: Path) -> dict[str, Any]:
-    """Проверяет затронутые .py файлы на Stop и блокирует завершение не больше одного раза."""
+    """Проверяет затронутые .py файлы на Stop и блокирует завершение только при ошибках."""
     clean = empty_response(host, "stop")
-
-    if host == "agy":
-        reason = payload.get("terminationReason")
-        if payload.get("continuationActive"):
-            save_state(state_path, {"touched": [], "pending": {}, "pending_norm": []})
-            return clean
-        if reason not in (None, "", "NO_TOOL_CALL"):
-            return clean
-    else:
-        if payload.get("stop_hook_active"):
-            save_state(state_path, {"touched": [], "pending": {}, "pending_norm": []})
-            return clean
 
     if not state_path.is_file():
         return clean
 
     state = load_state(state_path)
-    touched = [Path(p) for p in state.get("touched", [])]
-    # Очистка сразу после проверки страхует от повторной блокировки, даже если
-    # хост не выставит continuationActive или stop_hook_active.
-    save_state(state_path, {"touched": [], "pending": {}, "pending_norm": []})
 
-    if not touched:
+    if host == "agy":
+        reason = payload.get("terminationReason")
+        if payload.get("continuationActive"):
+            save_state(state_path, reset_turn_state(state_path, state))
+            return clean
+        if reason not in (None, "", "NO_TOOL_CALL"):
+            return clean
+    else:
+        if payload.get("stop_hook_active"):
+            save_state(state_path, reset_turn_state(state_path, state))
+            return clean
+
+    if state.get("stop_blocked"):
+        save_state(state_path, reset_turn_state(state_path, state))
         return clean
 
-    issues_by_file, safe_for_normalize = scan_files(touched, cwd)
-    if not issues_by_file:
+    touched = [Path(p) for p in state.get("touched", [])]
+    if not touched:
+        save_state(state_path, reset_turn_state(state_path, state))
+        return clean
+
+    errors_by_file, warnings_by_file, safe_for_normalize = scan_files(
+        touched,
+        cwd,
+        baselines=state.get("baselines"),
+        baseline_untracked=set(state.get("baseline_untracked", [])),
+        baseline_dirty=set(state.get("baseline_dirty", [])),
+    )
+
+    # Очистка сразу после проверки страхует от повторной блокировки, даже если
+    # хост не выставит continuationActive или stop_hook_active.
+    save_state(
+        state_path,
+        reset_turn_state(state_path, state, stop_blocked=bool(errors_by_file)),
+    )
+
+    if not errors_by_file:
         return clean
 
     message = format_message(
-        issues_by_file,
+        errors_by_file,
+        warnings_by_file,
         cwd,
         is_stop=True,
         safe_for_normalize=safe_for_normalize,
@@ -537,7 +865,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     """Разбирает аргументы командной строки хука."""
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--host", choices=("agy", "codex", "claude"))
-    parser.add_argument("--event", choices=("post-tool-use", "pre-invocation", "stop"))
+    parser.add_argument(
+        "--event",
+        choices=(
+            "session-start",
+            "user-prompt-submit",
+            "pre-tool-use",
+            "post-tool-use",
+            "pre-invocation",
+            "stop",
+        ),
+    )
     args, _ = parser.parse_known_args(argv)
     return args
 
@@ -563,10 +901,14 @@ def main(argv: list[str] | None = None) -> int:
         cwd = resolve_cwd(payload)
         state_path = state_file_path(payload, cwd)
 
-        if event == "post-tool-use":
+        if event in ("session-start", "user-prompt-submit"):
+            result = handle_baseline_refresh(cwd, state_path)
+        elif event == "pre-tool-use":
+            result = handle_pre_tool_use(payload, cwd, state_path)
+        elif event == "post-tool-use":
             result = handle_post_tool_use(host, payload, cwd, state_path)
         elif event == "pre-invocation":
-            result = handle_pre_invocation(host, cwd, state_path)
+            result = handle_pre_invocation(host, payload, cwd, state_path)
         elif event == "stop":
             result = handle_stop(host, payload, cwd, state_path)
         else:

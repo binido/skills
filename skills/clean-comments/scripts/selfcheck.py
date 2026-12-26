@@ -64,6 +64,44 @@ def check_scanner_finds_issues() -> None:
         assert expected in found, f'сканер не нашёл: {expected}'
 
 
+def check_public_doc_and_valid_syntax() -> None:
+    """Публичные CLI/API докстринги не нормализуются, а секции и списки проходят сканер."""
+    sample = (
+        '@click.command()\n'
+        'def cli() -> None:\n'
+        '    """Выгружает отчёт — для пользователя."""\n'
+        '    # Комментарий с — тире\n'
+        '    return None\n\n'
+        'def calc(value: int) -> int:\n'
+        '    """Считает итог.\n\n'
+        '    Правила:\n'
+        '    - больше нуля\n\n'
+        '    Args:\n'
+        '        value: Входное число.\n'
+        '    """\n'
+        '    return value  # pragma: no cover\n'
+    )
+    fixed, _ = normalize_chars.rewrite(sample)
+    assert '"""Выгружает отчёт — для пользователя."""' in fixed, (
+        'замена залезла в докстринг CLI-команды'
+    )
+    assert '# Комментарий с - тире' in fixed, 'обычный комментарий не нормализован'
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'valid.py'
+        path.write_text(
+            'def calc(value: int) -> int:\n'
+            '    """Считает итог.\n\n'
+            '    Правила:\n'
+            '    - больше нуля\n\n'
+            '    Args:\n'
+            '        value: Входное число.\n'
+            '    """\n'
+            '    return value  # pragma: no cover\n',
+            encoding='utf-8',
+        )
+        assert scan_comments.report(path) == [], 'сканер дал ложное срабатывание на валидный код'
+
+
 def main() -> int:
     """Прогоняет все проверки."""
     checks = [
@@ -71,6 +109,7 @@ def main() -> int:
         check_comments_normalised,
         check_ascii_not_flagged,
         check_scanner_finds_issues,
+        check_public_doc_and_valid_syntax,
     ]
     for check in checks:
         check()

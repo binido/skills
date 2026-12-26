@@ -3,9 +3,9 @@ name: test-style
 description: >
   Targeted testing policy for any language: separate durable tests in the main
   suite from ephemeral tests in a tmp folder inside tests that are deleted when
-  done. Use whenever writing or editing tests (unit, integration, API, E2E) or
-  verifying compatibility, migrations, or rare edge cases with code. Use
-  clean-tests to prune an existing bloated suite.
+  done. Use when writing or editing tests (unit, integration, API, E2E) or
+  verifying compatibility, migrations, or rare edge cases with code. Skip for
+  read-only analysis; use clean-tests to prune an existing bloated suite.
 ---
 
 # Targeted and Ephemeral Tests
@@ -14,6 +14,10 @@ A test in the repository is a long-term asset that humans and agents will read,
 maintain, and run in CI for years. A one-off check for a hypothesis or backward
 compatibility is disposable scaffolding that does not belong in the permanent
 suite.
+
+Explicit user instructions and project testing rules take priority. While
+`mentor` mode is active or during read-only audits, use these rules for guidance
+only — do not edit test files or create `tmp` test files in the repository.
 
 Before writing any check, classify it into one of three buckets.
 
@@ -103,10 +107,11 @@ when one already covers that seam.
 3. **Cleanup before finishing.** Once verified:
    - if a real long-term contract or regression surfaced, write a targeted
      durable test in the main suite;
-   - delete all temporary test files;
+   - delete all temporary test files created for this task (never delete
+     pre-existing user files);
    - remove the `tmp` directory if created for this task and now empty.
-4. **Zero leftovers.** Never leave temporary tests in git, the working tree, or
-   a PR/MR.
+4. **Zero leftovers.** Never leave temporary tests created during this task in
+   git, the working tree, or a PR/MR.
 
 ## Pre-handoff checklist
 
@@ -114,10 +119,14 @@ A task is not done until every item holds:
 
 1. Every new or edited durable test passes the three-question gate and adds no
    same-branch duplicates.
-2. No leftover `.only`, unconditional `.skip` / `#[ignore]` / `@Disabled`,
-   assertion-less tests, or tautological `assert True` checks.
-3. All temporary tests in `tmp` and `*_tmp_test.*` / `*.tmp.test.*` files are
-   deleted, and any empty `tmp` directory is removed.
+2. No leftover `.only`, unjustified `.skip` / `#[ignore]` / `@Disabled`, empty
+   or assertion-less tests, or tautological `assert True` checks. Valid
+   conditional skips and justified skips (external services, hardware, platform
+   limits, documented `#[ignore = "..."]`) and tests that assert through helper
+   functions are allowed.
+3. All temporary tests created for this task in `tmp` and `*_tmp_test.*` /
+   `*.tmp.test.*` files are deleted, and any empty `tmp` directory created for
+   this task is removed.
 4. Relevant durable tests pass **after** deleting temporary tests.
 
 Do not prune unrelated legacy tests during a feature or fix task — use

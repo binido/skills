@@ -11,6 +11,57 @@ from pathlib import Path
 
 SKIP_PARTS = {'.venv', 'venv', '__pycache__', 'migrations', 'node_modules', '.git'}
 
+PUBLIC_DECORATOR_ATTRS = frozenset({
+    'get', 'post', 'put', 'patch', 'delete', 'options', 'head',
+    'route', 'api_route', 'websocket', 'api_view', 'action',
+    'extend_schema', 'extend_schema_view', 'swagger_auto_schema',
+    'command', 'group', 'tool', 'prompt', 'resource',
+    'query', 'mutation', 'subscription',
+})
+PUBLIC_DECORATOR_ROOTS = frozenset({
+    'click', 'typer', 'strawberry', 'ariadne', 'graphene', 'drf_spectacular',
+})
+PUBLIC_CLASS_BASES = frozenset({
+    'Command', 'Group', 'BaseCommand', 'APIView', 'ViewSet',
+    'GenericViewSet', 'ModelViewSet', 'ReadOnlyModelViewSet',
+})
+
+
+def _decorator_parts(dec: ast.expr) -> list[str]:
+    node = dec.func if isinstance(dec, ast.Call) else dec
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    parts.reverse()
+    return parts
+
+
+def _base_name(base: ast.expr) -> str:
+    if isinstance(base, ast.Name):
+        return base.id
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    return ''
+
+
+def is_public_doc_owner(owner: ast.AST) -> bool:
+    """Определяет, используется ли докстринг узла для API-схемы или CLI-справки."""
+    if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        for dec in owner.decorator_list:
+            parts = _decorator_parts(dec)
+            if not parts:
+                continue
+            if parts[-1] in PUBLIC_DECORATOR_ATTRS or parts[0] in PUBLIC_DECORATOR_ROOTS:
+                return True
+    if isinstance(owner, ast.ClassDef):
+        for base in owner.bases:
+            if _base_name(base) in PUBLIC_CLASS_BASES:
+                return True
+    return False
+
 
 def changed_files(base: str = 'develop') -> list[Path]:
     """Отдаёт изменённые в ветке .py файлы относительно базы."""
@@ -56,13 +107,13 @@ def comment_spans(src: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-def docstring_nodes(src: str) -> list[ast.Constant]:
-    """Отдаёт узлы-докстринги модуля, классов и функций."""
+def docstring_entries(src: str) -> list[tuple[ast.Constant, ast.AST]]:
+    """Отдает пары (узел-докстринг, владелец) для модуля, классов и функций."""
     try:
         tree = ast.parse(src)
     except SyntaxError:
         return []
-    found = []
+    found: list[tuple[ast.Constant, ast.AST]] = []
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Module, ast.ClassDef,
                                  ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -71,5 +122,11 @@ def docstring_nodes(src: str) -> list[ast.Constant]:
         if (body and isinstance(body[0], ast.Expr)
                 and isinstance(body[0].value, ast.Constant)
                 and isinstance(body[0].value.value, str)):
-            found.append(body[0].value)
+            found.append((body[0].value, node))
+    found.sort(key=lambda item: (item[0].lineno, item[0].col_offset))
     return found
+
+
+def docstring_nodes(src: str) -> list[ast.Constant]:
+    """Отдает узлы-докстринги модуля, классов и функций."""
+    return [node for node, _ in docstring_entries(src)]

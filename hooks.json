@@ -1,5 +1,24 @@
 {
   "comment-check": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/comment_check.py --host agy --event session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/comment_check.py --host agy --event pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
@@ -28,9 +47,28 @@
     ]
   },
   "test-check": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/test_check.py --host agy --event session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/test_check.py --host agy --event pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
-        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "matcher": "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
         "hooks": [
           {
             "type": "command",

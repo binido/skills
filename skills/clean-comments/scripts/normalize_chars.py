@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from _common import comment_spans, docstring_nodes, targets  # noqa: E402
+from _common import comment_spans, docstring_entries, is_public_doc_owner, targets  # noqa: E402
 
 # Что не набирается с обычной клавиатуры и на что это меняется.
 # Знак № и градус °, наоборот, остаются: № есть на русской раскладке, а у градуса нет
@@ -72,7 +72,9 @@ def regions(src: str) -> list[tuple[int, int]]:
     for row, col, text in comment_spans(src):
         begin = from_chars(row, col)
         spans.append((begin, begin + len(text)))
-    for node in docstring_nodes(src):
+    for node, owner in docstring_entries(src):
+        if is_public_doc_owner(owner):
+            continue
         if node.end_lineno is None or node.end_col_offset is None:
             continue
         spans.append((

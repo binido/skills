@@ -64,6 +64,7 @@ npx skills@latest add binido/skills -g
 | [change](skills/change/SKILL.md) | Общий процесс нетривиального изменения, дополняющий профильные скиллы любого агента |
 | [clean-comments](skills/clean-comments/SKILL.md) | Чистка уже написанных комментариев и докстрингов |
 | [clean-tests](skills/clean-tests/SKILL.md) | Чистка раздутых, дублирующих и забытых временных тестов |
+| [clean-ui](skills/clean-ui/SKILL.md) | По запросу проверяет и упрощает существующие веб-, настольные и мобильные интерфейсы. Убирает визуальный шум, согласует спорные правки и сравнивает результат с исходным экраном. |
 | [comment-style](skills/comment-style/SKILL.md) | Сразу пишет комментарии и докстринги в нужном стиле |
 | [deslop-ui](skills/deslop-ui/SKILL.md) | Убирает визуальный шум, лишние подписи и рамки. Автор — [Grant Evans (@gwevans)](https://github.com/gwevans). Оригинал — [gwevans/skills](https://github.com/gwevans/skills). |
 | [mentor](skills/mentor/SKILL.md) | Режим наставника: подсказки вместо готового кода, только ручной вызов |
